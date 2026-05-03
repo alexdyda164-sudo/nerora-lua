@@ -1,0 +1,548 @@
+-- ================================================
+--   MM2 Gun Abuse v5
+--   Only kills Murderer
+--   Rapid Fire via remote bypass + TP method
+-- ================================================
+
+local Players = game:GetService("Players")
+local TweenService = game:GetService("TweenService")
+local RunService = game:GetService("RunService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local LP = Players.LocalPlayer
+local PlayerGui = LP:WaitForChild("PlayerGui")
+
+-- Cleanup
+local old = PlayerGui:FindFirstChild("GunAbuseV4")
+if old then old:Destroy() end
+
+-- ================================================
+-- STATE
+-- ================================================
+local enabled = false
+local rapidFire = false
+local shooting = false
+
+-- ================================================
+-- UTILS
+-- ================================================
+local function getChar() return LP.Character end
+local function getHRP()
+    local c = getChar()
+    return c and c:FindFirstChild("HumanoidRootPart")
+end
+
+local function isAlive(p)
+    if not p or not p.Character then return false end
+    local h = p.Character:FindFirstChildOfClass("Humanoid")
+    return h and h.Health > 0
+end
+
+local function getGunTool()
+    local char = getChar()
+    if not char then return nil end
+    for _, t in ipairs(char:GetChildren()) do
+        if t:IsA("Tool") then
+            local n = t.Name:lower()
+            if n == "gun" or n:find("sheriff") or n:find("gun") then return t end
+        end
+    end
+    for _, t in ipairs(LP.Backpack:GetChildren()) do
+        if t:IsA("Tool") then
+            local n = t.Name:lower()
+            if n == "gun" or n:find("sheriff") or n:find("gun") then return t end
+        end
+    end
+    return nil
+end
+
+local function equipGun()
+    local tool = getGunTool()
+    if not tool then return false end
+    local char = getChar()
+    if not char then return false end
+    if not char:FindFirstChild(tool.Name) then
+        tool.Parent = char
+        task.wait(0.15)
+    end
+    return true
+end
+
+local function isMurderer(p)
+    if not p or not p.Character then return false end
+    for _, t in ipairs(p.Character:GetChildren()) do
+        if t:IsA("Tool") then
+            local n = t.Name:lower()
+            if n == "knife" or n:find("knife") or n:find("murder") then return true end
+        end
+    end
+    return false
+end
+
+local function getMurderer()
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LP and isMurderer(p) then return p end
+    end
+    return nil
+end
+
+-- Find ALL shoot remotes inside gun + ReplicatedStorage
+local function getShootRemote(gun)
+    if not gun then return nil end
+    for _, v in ipairs(gun:GetDescendants()) do
+        if v:IsA("RemoteEvent") or v:IsA("RemoteFunction") then
+            return v
+        end
+    end
+    for _, v in ipairs(ReplicatedStorage:GetDescendants()) do
+        if v:IsA("RemoteEvent") then
+            local n = v.Name:lower()
+            if n:find("shoot") or n:find("fire") or n:find("gun") or n:find("bullet") then
+                return v
+            end
+        end
+    end
+    return nil
+end
+
+-- ================================================
+-- SOUND HACKS
+-- Mute reload sounds, spam shoot sound client-side
+-- ================================================
+local function hackGunSounds(gun)
+    if not gun then return end
+    for _, s in ipairs(gun:GetDescendants()) do
+        if s:IsA("Sound") then
+            local n = s.Name:lower()
+            -- Kill reload / empty sounds
+            if n:find("reload") or n:find("empty") or n:find("cock") or n:find("click") then
+                s.Volume = 0
+                s.TimePosition = 0
+                -- Prevent it from ever playing
+                pcall(function() s:Stop() end)
+            end
+        end
+    end
+end
+
+local function spamShootSound(gun)
+    if not gun then return end
+    for _, s in ipairs(gun:GetDescendants()) do
+        if s:IsA("Sound") then
+            local n = s.Name:lower()
+            if n:find("shoot") or n:find("fire") or n:find("shot") or n == "sound" then
+                pcall(function() s:Play() end)
+                return
+            end
+        end
+    end
+end
+
+-- ================================================
+-- CLIENT BULLET VISUAL (cosmetic, no cooldown)
+-- Creates fake bullet tracer client-side every shot
+-- ================================================
+local function spawnClientBullet(fromPos, toPos)
+    pcall(function()
+        local part = Instance.new("Part")
+        part.Size = Vector3.new(0.1, 0.1, (toPos - fromPos).Magnitude)
+        part.CFrame = CFrame.lookAt((fromPos + toPos) / 2, toPos) * CFrame.Angles(0, 0, 0)
+        part.Anchored = true
+        part.CanCollide = false
+        part.CanQuery = false
+        part.CastShadow = false
+        part.Material = Enum.Material.Neon
+        part.Color = Color3.fromRGB(255, 240, 100)
+        part.Transparency = 0.3
+        part.Parent = workspace
+        game:GetService("Debris"):AddItem(part, 0.08)
+    end)
+end
+
+-- ================================================
+-- CORE SHOOT
+-- ================================================
+
+local StatusLbl, DebugLbl
+local VOID = CFrame.new(50000, 100000, 50000)
+
+-- Removes the gun's internal ammo/cooldown values so it never needs reload
+local function removeGunCooldowns(gun)
+    if not gun then return end
+    for _, v in ipairs(gun:GetDescendants()) do
+        -- Zero out any ammo IntValue / NumberValue
+        if v:IsA("IntValue") or v:IsA("NumberValue") then
+            local n = v.Name:lower()
+            if n:find("ammo") or n:find("bullet") or n:find("cooldown") or n:find("cd") or n:find("wait") then
+                pcall(function() v.Value = 999 end)
+            end
+        end
+        -- Kill BoolValue "CanShoot" type locks
+        if v:IsA("BoolValue") then
+            local n = v.Name:lower()
+            if n:find("can") or n:find("shoot") or n:find("ready") or n:find("reload") then
+                pcall(function() v.Value = true end)
+            end
+        end
+    end
+end
+
+local function shootOnce(target, gun, remote)
+    if not isAlive(target) then return end
+    local myHRP = getHRP()
+    if not myHRP then return end
+    local tHRP = target.Character and target.Character:FindFirstChild("HumanoidRootPart")
+    if not tHRP then return end
+
+    myHRP.CFrame = tHRP.CFrame * CFrame.new(0, 0, 1.5)
+    task.wait(0.03)
+
+    removeGunCooldowns(gun)
+
+    if remote then
+        if remote:IsA("RemoteEvent") then
+            pcall(function() remote:FireServer(tHRP.Position) end)
+            pcall(function() remote:FireServer(target, tHRP.Position) end)
+            pcall(function() remote:FireServer() end)
+        elseif remote:IsA("RemoteFunction") then
+            pcall(function() remote:InvokeServer(tHRP.Position) end)
+        end
+    end
+    pcall(function() gun:Activate() end)
+
+    spawnClientBullet(myHRP.Position, tHRP.Position)
+    spamShootSound(gun)
+end
+
+local function shootMurdererLoop()
+    shooting = true
+
+    local hrp = getHRP()
+    if hrp then hrp.CFrame = VOID end
+    task.wait(0.3)
+
+    if not equipGun() then
+        if StatusLbl then StatusLbl.Text = "● No gun! Are you Sheriff?" end
+        shooting = false
+        return
+    end
+
+    local gun = getGunTool()
+    local remote = getShootRemote(gun)
+
+    -- Hack sounds and remove cooldowns immediately
+    hackGunSounds(gun)
+    removeGunCooldowns(gun)
+
+    -- Keep re-patching every second in case MM2 resets values
+    task.spawn(function()
+        while shooting and enabled do
+            hackGunSounds(gun)
+            removeGunCooldowns(gun)
+            task.wait(1)
+        end
+    end)
+
+    if StatusLbl then
+        StatusLbl.Text = "● Hunting murderer..."
+        StatusLbl.TextColor3 = Color3.fromRGB(255, 80, 80)
+    end
+
+    while shooting and enabled do
+        local murderer = getMurderer()
+
+        if not murderer or not isAlive(murderer) then
+            if DebugLbl then DebugLbl.Text = "Waiting for murderer..." end
+            task.wait(0.3)
+        else
+            if DebugLbl then DebugLbl.Text = "🔪 Killing: " .. murderer.Name end
+            local tHRP = murderer.Character and murderer.Character:FindFirstChild("HumanoidRootPart")
+
+            if rapidFire then
+                -- NO cooldown rapid fire:
+                -- Stay on murderer, spam remote + activate + sound + client bullet
+                -- Uses RunService heartbeat so there's truly no task.wait() delay
+                if tHRP then
+                    local myHRP = getHRP()
+                    if myHRP then
+                        myHRP.CFrame = tHRP.CFrame * CFrame.new(0, 0, 1.5)
+
+                        local rfConn
+                        rfConn = RunService.Heartbeat:Connect(function()
+                            if not rapidFire or not shooting or not enabled then
+                                rfConn:Disconnect()
+                                return
+                            end
+                            if not isAlive(murderer) then
+                                rfConn:Disconnect()
+                                return
+                            end
+
+                            -- Re-grab tHRP each frame in case they moved
+                            local currentHRP = murderer.Character and murderer.Character:FindFirstChild("HumanoidRootPart")
+                            if not currentHRP then rfConn:Disconnect() return end
+
+                            -- Stick to them
+                            local mHRP = getHRP()
+                            if mHRP then
+                                mHRP.CFrame = currentHRP.CFrame * CFrame.new(0, 0, 1.5)
+                            end
+
+                            removeGunCooldowns(gun)
+
+                            -- Fire server
+                            if remote then
+                                if remote:IsA("RemoteEvent") then
+                                    pcall(function() remote:FireServer(currentHRP.Position) end)
+                                    pcall(function() remote:FireServer() end)
+                                end
+                            end
+                            pcall(function() gun:Activate() end)
+
+                            -- Client side visuals + sound (no server needed)
+                            if mHRP then
+                                spawnClientBullet(mHRP.Position, currentHRP.Position)
+                            end
+                            spamShootSound(gun)
+                        end)
+
+                        -- Wait until rapid fire is off or murderer dies or disabled
+                        while rapidFire and shooting and enabled and isAlive(murderer) do
+                            task.wait(0.05)
+                        end
+
+                        rfConn:Disconnect()
+
+                        local h = getHRP()
+                        if h then h.CFrame = VOID end
+                    end
+                end
+            else
+                -- Normal mode
+                shootOnce(murderer, gun, remote)
+                local myHRP = getHRP()
+                if myHRP then myHRP.CFrame = VOID end
+                task.wait(0.15)
+            end
+        end
+    end
+
+    local h = getHRP()
+    if h then h.CFrame = VOID end
+
+    if StatusLbl then
+        StatusLbl.Text = "● Stopped"
+        StatusLbl.TextColor3 = Color3.fromRGB(120,120,130)
+    end
+    if DebugLbl then DebugLbl.Text = "" end
+    shooting = false
+end
+
+-- ================================================
+-- SHERIFF DETECTOR
+-- ================================================
+local function onToolAdded(tool)
+    if not enabled or shooting then return end
+    local n = tool.Name:lower()
+    if n == "gun" or n:find("sheriff") or n:find("gun") then
+        if StatusLbl then
+            StatusLbl.Text = "● Sheriff! Starting..."
+            StatusLbl.TextColor3 = Color3.fromRGB(255, 200, 50)
+        end
+        task.wait(0.8)
+        if enabled and not shooting then
+            task.spawn(shootMurdererLoop)
+        end
+    end
+end
+
+local function connectChar(char)
+    for _, t in ipairs(char:GetChildren()) do
+        if t:IsA("Tool") then onToolAdded(t) end
+    end
+    char.ChildAdded:Connect(function(child)
+        if child:IsA("Tool") then onToolAdded(child) end
+    end)
+end
+
+if LP.Character then connectChar(LP.Character) end
+LP.CharacterAdded:Connect(function(char)
+    shooting = false
+    task.wait(0.5)
+    connectChar(char)
+end)
+
+-- ================================================
+-- GUI
+-- ================================================
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "GunAbuseV4"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+ScreenGui.Parent = PlayerGui
+
+local Main = Instance.new("Frame", ScreenGui)
+Main.Size = UDim2.new(0, 290, 0, 320)
+Main.Position = UDim2.new(0.5, -145, 0.5, -160)
+Main.BackgroundColor3 = Color3.fromRGB(8, 8, 12)
+Main.BorderSizePixel = 0
+Main.Active = true
+Main.Draggable = true
+Instance.new("UICorner", Main).CornerRadius = UDim.new(0, 16)
+
+local MainStroke = Instance.new("UIStroke", Main)
+MainStroke.Color = Color3.fromRGB(200, 30, 30)
+MainStroke.Thickness = 2
+
+-- PAID badge
+local Badge = Instance.new("Frame", Main)
+Badge.Size = UDim2.new(0, 64, 0, 24)
+Badge.Position = UDim2.new(1, -70, 0, 10)
+Badge.BackgroundColor3 = Color3.fromRGB(255, 190, 0)
+Badge.BorderSizePixel = 0; Badge.ZIndex = 6
+Instance.new("UICorner", Badge).CornerRadius = UDim.new(0, 6)
+local BLbl = Instance.new("TextLabel", Badge)
+BLbl.Size = UDim2.new(1,0,1,0); BLbl.BackgroundTransparency = 1
+BLbl.Text = "💰 PAID"; BLbl.TextColor3 = Color3.fromRGB(15,15,15)
+BLbl.TextScaled = true; BLbl.Font = Enum.Font.GothamBold; BLbl.ZIndex = 6
+
+-- Title bar
+local TBar = Instance.new("Frame", Main)
+TBar.Size = UDim2.new(1,0,0,50)
+TBar.BackgroundColor3 = Color3.fromRGB(160,15,15)
+TBar.BorderSizePixel = 0
+Instance.new("UICorner", TBar).CornerRadius = UDim.new(0,16)
+local TFix = Instance.new("Frame", TBar)
+TFix.Size=UDim2.new(1,0,0.5,0); TFix.Position=UDim2.new(0,0,0.5,0)
+TFix.BackgroundColor3=Color3.fromRGB(160,15,15); TFix.BorderSizePixel=0
+local TLbl = Instance.new("TextLabel", TBar)
+TLbl.Size=UDim2.new(1,-80,1,0); TLbl.Position=UDim2.new(0,12,0,0)
+TLbl.BackgroundTransparency=1; TLbl.Text="🔫  Gun Abuse"
+TLbl.TextColor3=Color3.new(1,1,1); TLbl.TextScaled=true
+TLbl.Font=Enum.Font.GothamBold; TLbl.TextXAlignment=Enum.TextXAlignment.Left
+
+local SubLbl = Instance.new("TextLabel", Main)
+SubLbl.Size=UDim2.new(1,-20,0,16); SubLbl.Position=UDim2.new(0,10,0,56)
+SubLbl.BackgroundTransparency=1; SubLbl.Text="Murder Mystery 2  •  v6"
+SubLbl.TextColor3=Color3.fromRGB(120,40,40); SubLbl.TextScaled=true
+SubLbl.Font=Enum.Font.GothamBold; SubLbl.TextXAlignment=Enum.TextXAlignment.Left
+
+StatusLbl = Instance.new("TextLabel", Main)
+StatusLbl.Size=UDim2.new(1,-20,0,20); StatusLbl.Position=UDim2.new(0,10,0,78)
+StatusLbl.BackgroundTransparency=1; StatusLbl.Text="● Status: Off"
+StatusLbl.TextColor3=Color3.fromRGB(120,120,130); StatusLbl.TextScaled=true
+StatusLbl.Font=Enum.Font.Gotham; StatusLbl.TextXAlignment=Enum.TextXAlignment.Left
+
+DebugLbl = Instance.new("TextLabel", Main)
+DebugLbl.Size=UDim2.new(1,-20,0,16); DebugLbl.Position=UDim2.new(0,10,0,100)
+DebugLbl.BackgroundTransparency=1; DebugLbl.Text=""
+DebugLbl.TextColor3=Color3.fromRGB(80,160,255); DebugLbl.TextScaled=true
+DebugLbl.Font=Enum.Font.Gotham; DebugLbl.TextXAlignment=Enum.TextXAlignment.Left
+
+-- Info box
+local FeatBox = Instance.new("Frame", Main)
+FeatBox.Size=UDim2.new(1,-20,0,68); FeatBox.Position=UDim2.new(0,10,0,122)
+FeatBox.BackgroundColor3=Color3.fromRGB(18,8,8); FeatBox.BorderSizePixel=0
+Instance.new("UICorner", FeatBox).CornerRadius=UDim.new(0,10)
+local FLbl = Instance.new("TextLabel", FeatBox)
+FLbl.Size=UDim2.new(1,-12,1,-8); FLbl.Position=UDim2.new(0,6,0,4)
+FLbl.BackgroundTransparency=1
+FLbl.Text="✦ TPs to void (won't die)\n✦ Only kills the Murderer\ \n✦ Rapid Fire: Heartbeat = no cooldown"
+FLbl.TextColor3=Color3.fromRGB(190,100,100); FLbl.TextScaled=true
+FLbl.Font=Enum.Font.Gotham; FLbl.TextWrapped=true
+
+-- ON/OFF buttons
+local OnBtn = Instance.new("TextButton", Main)
+OnBtn.Size=UDim2.new(0.46,-8,0,42); OnBtn.Position=UDim2.new(0,10,0,198)
+OnBtn.BackgroundColor3=Color3.fromRGB(30,130,60); OnBtn.BorderSizePixel=0
+OnBtn.Text="✔  ON"; OnBtn.TextColor3=Color3.fromRGB(160,255,160)
+OnBtn.TextScaled=true; OnBtn.Font=Enum.Font.GothamBold
+Instance.new("UICorner", OnBtn).CornerRadius=UDim.new(0,10)
+
+local OffBtn = Instance.new("TextButton", Main)
+OffBtn.Size=UDim2.new(0.46,-8,0,42); OffBtn.Position=UDim2.new(0.5,4,0,198)
+OffBtn.BackgroundColor3=Color3.fromRGB(160,20,20); OffBtn.BorderSizePixel=0
+OffBtn.Text="✖  OFF"; OffBtn.TextColor3=Color3.new(1,1,1)
+OffBtn.TextScaled=true; OffBtn.Font=Enum.Font.GothamBold
+Instance.new("UICorner", OffBtn).CornerRadius=UDim.new(0,10)
+
+-- Rapid Fire
+local RFBtn = Instance.new("TextButton", Main)
+RFBtn.Size=UDim2.new(1,-20,0,42); RFBtn.Position=UDim2.new(0,10,0,248)
+RFBtn.BackgroundColor3=Color3.fromRGB(25,40,120); RFBtn.BorderSizePixel=0
+RFBtn.Text="⚡  RAPID FIRE: OFF"; RFBtn.TextColor3=Color3.fromRGB(160,180,255)
+RFBtn.TextScaled=true; RFBtn.Font=Enum.Font.GothamBold
+Instance.new("UICorner", RFBtn).CornerRadius=UDim.new(0,10)
+
+local Cred = Instance.new("TextLabel", Main)
+Cred.Size=UDim2.new(1,0,0,14); Cred.Position=UDim2.new(0,0,1,-16)
+Cred.BackgroundTransparency=1; Cred.Text="Gun Abuse v6  •  Drag to move"
+Cred.TextColor3=Color3.fromRGB(40,18,18); Cred.TextScaled=true; Cred.Font=Enum.Font.Gotham
+
+-- ================================================
+-- BUTTON LOGIC
+-- ================================================
+local function updateUI()
+    if enabled then
+        OnBtn.BackgroundColor3 = Color3.fromRGB(30,200,80)
+        OnBtn.TextColor3 = Color3.new(1,1,1)
+        OffBtn.BackgroundColor3 = Color3.fromRGB(50,15,15)
+        OffBtn.TextColor3 = Color3.fromRGB(80,50,50)
+        MainStroke.Color = Color3.fromRGB(40,220,100)
+    else
+        OnBtn.BackgroundColor3 = Color3.fromRGB(30,80,50)
+        OnBtn.TextColor3 = Color3.fromRGB(100,150,100)
+        OffBtn.BackgroundColor3 = Color3.fromRGB(180,20,20)
+        OffBtn.TextColor3 = Color3.new(1,1,1)
+        MainStroke.Color = Color3.fromRGB(200,30,30)
+    end
+    if rapidFire then
+        RFBtn.BackgroundColor3 = Color3.fromRGB(50,100,230)
+        RFBtn.Text = "⚡  RAPID FIRE: ON"
+        RFBtn.TextColor3 = Color3.new(1,1,1)
+    else
+        RFBtn.BackgroundColor3 = Color3.fromRGB(25,40,120)
+        RFBtn.Text = "⚡  RAPID FIRE: OFF"
+        RFBtn.TextColor3 = Color3.fromRGB(160,180,255)
+    end
+end
+
+OnBtn.MouseButton1Click:Connect(function()
+    enabled = true
+    StatusLbl.Text = "● Waiting for Sheriff role..."
+    StatusLbl.TextColor3 = Color3.fromRGB(255,200,50)
+    updateUI()
+    -- Check if we're already sheriff right now
+    task.spawn(function()
+        task.wait(0.5)
+        if enabled and not shooting and getGunTool() then
+            task.spawn(shootMurdererLoop)
+        end
+    end)
+end)
+
+OffBtn.MouseButton1Click:Connect(function()
+    enabled = false
+    shooting = false
+    StatusLbl.Text = "● Status: Off"
+    StatusLbl.TextColor3 = Color3.fromRGB(120,120,130)
+    DebugLbl.Text = ""
+    updateUI()
+end)
+
+RFBtn.MouseButton1Click:Connect(function()
+    rapidFire = not rapidFire
+    updateUI()
+end)
+
+for _, btn in ipairs({OnBtn, OffBtn, RFBtn}) do
+    btn.MouseEnter:Connect(function()
+        TweenService:Create(btn, TweenInfo.new(0.1), {BackgroundTransparency=0.3}):Play()
+    end)
+    btn.MouseLeave:Connect(function()
+        TweenService:Create(btn, TweenInfo.new(0.1), {BackgroundTransparency=0}):Play()
+    end)
+end
+
+updateUI()
+print("[Gun Abuse v6] Loaded! Turn ON and wait to be Sheriff.")
